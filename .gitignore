@@ -1,0 +1,40 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# FL Studio SDK - proprietary Image-Line code, fetched not vendored
+native/sdk/
+native/build/
+
+# probe runtime artifacts
+
+# fetched .flp corpus (third-party test inputs, not vendored)
+mcp-server/tests/corpus/data/
+.env
+.env.*
+
+/local/
+/work/
+/offline/machine.local.json
+/enhanced.bundle
+
+/acceptance/
+/outputs/
+*.wav
+*.mid
+*.mp3
+*.flac
+*.vst3
+*.log
+*.state
+*.flp
+*.bundle
+*.zip
+*.nfo
+*.fst
+plugins.json
+*.local.json

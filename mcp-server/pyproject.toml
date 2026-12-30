@@ -1,0 +1,120 @@
+[project]
+name = "fl-studio-agent"
+version = "0.1.43"
+description = "FL Studio MCP server: Claude, Codex, Cursor or VS Code makes music in your own FL Studio."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.0.0",
+    "python-rtmidi>=1.5.0",
+    "watchdog>=6.0.0",
+    "numpy>=2.0.0",
+    "flpkit==0.9.0",
+    # The run kernel's %pip installs with the engine's own interpreter.
+    "pip>=24.0",
+    # fl-mcp-install's Bridge download verifies HTTPS with the OS (fl/bridge.py).
+    "truststore>=0.10",
+    # run shows the images a cell displays.
+    "pillow>=11.0",
+    # The model listens by computing and plotting what it wants in run (docs/38), so the
+    # kernel ships the usual tools for it; anything else is a %pip install away.
+    "scipy>=1.13",
+    "matplotlib>=3.8",
+    "soundfile>=0.12",
+    # read_wav decodes FL's WavPack stock samples (and FLAC, MP3) with FFmpeg, which PyAV bundles.
+    "av>=14.0",
+    "librosa>=0.10",
+    "pyloudnorm>=0.1",
+    "mido>=1.3",
+    "music21>=9.1",
+    # fl.sounds ranks by sound with the CLAP model and fl.separate splits stems with Spleeter,
+    # both as ONNX in the server (sound_model.py, stem_model.py). onnxruntime ships no Intel
+    # macOS wheels, and its wheels follow a new Python by months: there fl.sounds matches by
+    # name only and fl.separate is unavailable.
+    "onnxruntime>=1.23; python_version < '3.15' and (sys_platform != 'darwin' or platform_machine == 'arm64')",
+]
+keywords = ["fl-studio", "mcp", "music-production", "piano-roll"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Artistic Software",
+]
+authors = [{ name = "Origami Research" }]
+maintainers = [{ name = "Origami Research" }]
+
+[project.urls]
+Homepage = "https://musicarena.io/mcp"
+Repository = "https://github.com/origami-research/fl-studio-agent"
+Documentation = "https://github.com/origami-research/fl-studio-agent/tree/main/docs"
+
+[project.optional-dependencies]
+
+[project.scripts]
+fl-studio-agent = "fl_mcp.server:main"
+fl-mcp-doctor = "fl_mcp.doctor:main"
+fl-mcp-contract = "fl_mcp.contract:main"
+fl-mcp-dev-session = "fl_mcp.dev_session:main"
+fl-mcp-install = "fl_mcp.fl.install:main"
+fl-mcp-samples = "fl_mcp.user_sounds:main"
+fl-mcp-control-broker = "fl_mcp.core.carriers.control_broker:main"
+fl-mcp-template = "fl_mcp.template:main"
+fl-mcp-listen = "fl_mcp.audio_stream:main"
+fl-mcp-kernel-sid = "fl_mcp.kernel.windows:print_sid"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+# Everything the runtime reads ships inside src/fl_mcp (the FL-side scripts in
+# fl_scripts/, the template, profiles), so a wheel built from this tree or from
+# its sdist is identical and self-contained. The one outside file is LICENSE,
+# which only the sdist route (scripts/build-wheel.sh) carries into the wheel.
+[tool.hatch.build.targets.wheel]
+packages = ["src/fl_mcp"]
+artifacts = ["src/fl_mcp/assets/session-template.flp"]
+
+[tool.hatch.build.targets.sdist.force-include]
+"../LICENSE" = "LICENSE"
+
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pyflp>=2.0",
+    "python-rtmidi>=1.5",
+    "flpkit==0.9.0",
+]
+
+[tool.ruff]
+line-length = 110
+
+[tool.ruff.lint]
+# Enforce the hygiene the code-quality proposal (docs/19) is built on. TRY003
+# (vanilla raise messages) and PLC0415 (in-function imports) are baselined here
+# and retired in proposal phases 2-3 (they need package unification first).
+select = ["E", "F", "I", "BLE", "TRY", "SIM", "PTH", "TID", "RUF"]
+ignore = ["TRY003", "PLC0415", "E501"]  # E402 retired: fl/ quarantine fixed the cross-tree boundary (#80)
+
+[tool.ruff.lint.per-file-ignores]
+# Tests may catch broadly / suppress deliberately. RUF059: unpacking a fixture
+# tuple (`session, bridge, control = wired`) and using a subset is idiomatic.
+"tests/**" = ["BLE", "TRY", "SIM105", "RUF059"]
+# E402: the frozen codec is embedded after its host imports.
+# BLE001/TRY004: FL's callback boundaries cannot let host exceptions escape.
+# PTH112: FL's embedded stdlib subset is unverified, so this file adds no pathlib import.
+"src/fl_mcp/fl_scripts/device_FLMCP.py" = ["BLE001", "E402", "PTH112", "TRY004"]
+
+[tool.pytest.ini_options]
+# `src` makes `fl_mcp` importable and `tests` holds test-only compatibility
+# helpers. The private live-test harness is intentionally not on this path.
+pythonpath = ["src", "tests"]
+testpaths = ["tests"]
+markers = ["e2e: live-FL end-to-end tests; require a real FL Studio and FL_E2E=1 (see tests/e2e)"]

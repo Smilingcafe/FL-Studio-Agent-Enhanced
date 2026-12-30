@@ -1,0 +1,1157 @@
+"""The pythonic surface the model drives - a live FL session as an object.
+
+LANE K implements this module (docs/21). Plain Python semantics, per the
+owner's call (2026-08): every method APPLIES IMMEDIATELY and either returns
+the confirmed result or raises with the reason. No queues, no ``flush()``, no
+``cell()``, no partial states - one call is the atomic unit, and an error
+reads like Python: a traceback pointing at the failing line.
+
+Helpers: none, by design. The methods ARE the API; anything reusable lives in
+session/flp/store. A private function appearing here is a design smell.
+"""
+
+from __future__ import annotations
+
+import itertools
+import re
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Annotated, Any, Literal, overload
+
+import numpy as np
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Field,
+    PrivateAttr,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
+
+from fl_mcp import errors, guides
+from fl_mcp.audio import read_wav
+from fl_mcp.contract import SceneNotesResult, SceneSummary
+
+from . import schemas
+from .kernel.wire import MAX_AUDIO_BYTES
+from .schemas import (
+    MIXER_HEADING,
+    AutomationPoint,
+    AutomationTake,
+    ChannelLevels,
+    ChannelPreset,
+    ChannelRoute,
+    ChannelSound,
+    CheckResult,
+    LoadKind,
+    MixerEffect,
+    MixerLevels,
+    MixerSend,
+    Note,
+    NoteWriteMode,
+    PatternInfo,
+    PlacedClip,
+    PlaylistClip,
+    PluginParam,
+    RenderReceipt,
+    RenderSpan,
+    SearchBy,
+    Sound,
+    StemsReceipt,
+    Target,
+    WriteResult,
+)
+from .session import FLSession, create_session
+from .sounds import SEARCH_LIMIT_MAX, is_library_path, is_preset_path
+
+SdkChannel = Annotated[int, Field(strict=True, ge=0)]
+SdkPattern = Annotated[int, Field(strict=True, ge=1)]
+SdkLimit = Annotated[int, Field(strict=True, ge=0)]
+NormalizedValue = Annotated[float, Field(strict=True, ge=0, le=1)]
+
+NoteInput = Note | dict[str, object]
+AutomationPointInput = AutomationPoint | dict[str, object]
+
+
+class _ChannelArgs(BaseModel):
+    name_or_index: str | SdkChannel
+
+
+class _TargetArgs(BaseModel):
+    channel: SdkChannel
+    pattern: SdkPattern = 1
+
+
+class _ParamsArgs(BaseModel):
+    query: str | None = None
+    limit: SdkLimit = 40
+
+
+class _ParamSetArgs(BaseModel):
+    param: str | SdkChannel
+    # A normalized float is validated here; a str (display/option value) is
+    # passed through and validated against the captured plugin model downstream.
+    value: NormalizedValue | Annotated[str, Field(strict=True)]
+
+
+class _ChannelLevelsArgs(BaseModel):
+    volume: NormalizedValue | None = None
+    pan: Annotated[float, Field(strict=True, ge=-1, le=1)] | None = None
+    pitch: Annotated[int, Field(strict=True, ge=-48, le=48)] | None = None
+
+
+class _RouteArgs(BaseModel):
+    mixer_track: SdkChannel
+
+
+class _EffectArgs(BaseModel):
+    slot: Annotated[int, Field(strict=True, ge=0, le=9)]
+
+
+class _MixerLevelsArgs(BaseModel):
+    volume: NormalizedValue | None = None
+    pan: Annotated[float, Field(strict=True, ge=-1, le=1)] | None = None
+
+
+class _SendArgs(BaseModel):
+    dst_track: SdkChannel
+    level: NormalizedValue | None = None
+    on: Annotated[bool, Field(strict=True)] = True
+
+
+# A pattern by number or name; a Pattern (or an AutomationTake's pattern) stands for its number.
+SdkPatternRef = Annotated[
+    SdkPattern | Annotated[str, Field(strict=True, min_length=1)],
+    BeforeValidator(lambda value: value.number if isinstance(value, PatternInfo) else value),
+]
+SdkBar = Annotated[int, Field(strict=True, ge=1)]
+
+
+class _NewPatternArgs(BaseModel):
+    name: Annotated[str, Field(strict=True, min_length=1)]
+    copy_of: SdkPatternRef | None = None
+
+
+class _RenamePatternArgs(BaseModel):
+    pattern: SdkPatternRef
+    name: Annotated[str, Field(strict=True, min_length=1)]
+
+
+class _PatternArgs(BaseModel):
+    pattern: SdkPatternRef
+
+
+class _BarsArgs(BaseModel):
+    bars: SdkBar | Annotated[list[SdkBar], Field(min_length=1)]
+
+
+class _PlaceArgs(_BarsArgs):
+    pattern: SdkPatternRef
+
+
+class _AutomateArgs(BaseModel):
+    points: Annotated[list[AutomationPoint], Field(min_length=2)]
+    bar: SdkBar
+    param: SdkChannel | Annotated[str, Field(strict=True, min_length=1)]
+    mixer_track: SdkChannel | None = None
+    slot: Annotated[int, Field(strict=True, ge=0, le=9)] | None = None
+
+    @model_validator(mode="after")
+    def _straight_lines(self) -> _AutomateArgs:
+        positions = [p.position for p in self.points]
+        if positions[0] != 0:
+            raise ValueError("the first point is at beat 0, where the automation starts")
+        if any(b <= a for a, b in itertools.pairwise(positions)):
+            raise ValueError("point positions must increase")
+        if any(p.tension for p in self.points):
+            raise ValueError("points are joined by straight lines; leave out tension")
+        if any(not 0 <= p.value <= 1 for p in self.points):
+            raise ValueError("values are 0..1 across the control's range")
+        return self
+
+
+class _SetPresetArgs(BaseModel):
+    preset: SdkChannel | Annotated[str, Field(strict=True, min_length=1)]
+
+
+class _SoundsArgs(BaseModel):
+    query: Annotated[str, Field(strict=True)] = ""
+    kind: LoadKind | None = None
+    plugin: Annotated[str, Field(strict=True)] | None = None
+    limit: Annotated[int, Field(strict=True, ge=1, le=SEARCH_LIMIT_MAX)] = 20
+    by: SearchBy = "both"
+
+
+class _RenderArgs(BaseModel):
+    bars: Annotated[int, Field(strict=True, ge=1)] | None = None
+    start_bar: Annotated[int, Field(strict=True, ge=1)] = 1
+    stems: (
+        Literal["channels", "mixer"]
+        | Annotated[list[Annotated[str, Field(strict=True)] | SdkChannel], Field(min_length=1)]
+        | None
+    ) = None
+
+
+class _LoadArgs(BaseModel):
+    """A stock sound to load: a Sound from fl.sounds() of the right kind, or its path."""
+
+    sound: Sound | Annotated[str, Field(strict=True, min_length=1)]
+
+    @property
+    def path(self) -> str:
+        return self.sound.path if isinstance(self.sound, Sound) else self.sound
+
+
+_NOTES = TypeAdapter(list[Note])
+_AUTOMATION_POINTS = TypeAdapter(list[AutomationPoint])
+_WRITE_MODE = TypeAdapter(NoteWriteMode)
+
+
+class Render(type(Path())):
+    """A rendered WAV, which is itself the WAV's Path (r.name, str(r); open it, read it with
+    fl.read_wav, pass it to soundfile), and also says what played: ``span`` (start_bar,
+    beats, tempo_bpm, seconds), the channels ``solo``-ed and ``mute``-d for it, and
+    ``silent``: True when nothing in it reached -70 LUFS, as a note outside a sampled
+    instrument's keys or a channel with nothing to play records."""
+
+    span: RenderSpan
+    solo: tuple[int, ...]
+    mute: tuple[int, ...]
+    silent: bool
+
+    @classmethod
+    def of(cls, receipt: RenderReceipt) -> Render:
+        render = cls(receipt.path)
+        render.span, render.solo, render.mute = receipt.span, tuple(receipt.solo), tuple(receipt.mute)
+        render.silent = receipt.silent
+        return render
+
+    def __repr__(self) -> str:
+        span = getattr(self, "span", None)
+        if span is None:  # a path derived from a render (.parent, / "x") is a plain path
+            return super().__repr__()
+        heard = "".join(f", {k}={v!r}" for k, v in (("solo", self.solo), ("mute", self.mute)) if v)
+        silent = ", silent=True" if self.silent else ""
+        return f"Render({str(self)!r}, span={span!r}{heard}{silent})"
+
+
+class Stems(list[Render]):
+    """The stems a render recorded, one Render each, and ``skipped``: the channels it
+    left out because they have no notes in the bars it played."""
+
+    skipped: tuple[int, ...]
+
+    @classmethod
+    def of(cls, receipt: StemsReceipt) -> Stems:
+        stems = cls(Render.of(r) for r in receipt.stems)
+        stems.skipped = tuple(receipt.skipped)
+        return stems
+
+    def __repr__(self) -> str:
+        return f"Stems({list.__repr__(self)}, skipped={getattr(self, 'skipped', ())!r})"
+
+
+def _workspace_audio(sound: Sound | str | Path, call: str) -> Path | None:
+    """The sound as an audio file in the workspace, or None when it is a library sound."""
+    if isinstance(sound, Sound) or not Path(sound).is_file():
+        return None
+    file = Path(sound)
+    if file.stat().st_size > MAX_AUDIO_BYTES:
+        raise errors.invalid_argument(call, f"{file.name} is over {MAX_AUDIO_BYTES >> 20} MB; use a shorter or smaller file")
+    return file
+
+
+def _audio_payload(file: Path, session: object) -> bytes | Path:
+    return file.resolve() if getattr(session, "carries_audio_paths", False) else file.read_bytes()
+
+
+class Draft:
+    """The handle fl.draft() gives: keep() keeps the block's changes."""
+
+    kept = False
+
+    def keep(self) -> None:
+        """Keep every change made in the block."""
+        self.kept = True
+
+
+class Playlist(list[PlaylistClip]):
+    """The playlist's clips (see fl.playlist), and the way to add audio to it."""
+
+    def __init__(self, fl: FL) -> None:
+        super().__init__(fl._session.playlist())
+        self._fl = fl
+
+    def place(self, sound: Sound | str | Path, bars: int | Sequence[int]) -> list[PlaylistClip]:
+        """Put an audio file in the song at each of ``bars`` as an audio clip: a Sound from
+        ``fl.sounds()`` (a sample, such as a stock loop or vocal), its path, or the path of any
+        audio file in your workspace, such as a chop, a stretched loop or a stem from
+        fl.separate (WAV, FLAC, AIFF, MP3, Ogg, Opus, M4A or WebM). It plays from the bar,
+        on a playlist track FL picks, and a render plays it. A library sound whose ``bpm`` is
+        known is time-stretched to ``fl.tempo`` first (pitch kept), so it fits the song; one
+        with no bpm, and any file of yours, is placed as it is. Adds a clip each time, so give
+        every bar in one call and place a file once per bar. fl cannot move or remove a
+        clip. Returns each clip with its start and length in beats; track is None, FL does
+        not report an audio clip's track.
+        """
+        try:
+            args = _BarsArgs(bars=bars if isinstance(bars, int) else list(bars))
+        except ValidationError as exc:
+            raise errors.invalid_argument("Playlist.place", str(exc)) from None
+        bars_list = [args.bars] if isinstance(args.bars, int) else args.bars
+        if not isinstance(sound, Sound | str | Path):
+            raise errors.invalid_argument(
+                "Playlist.place", f"pass a Sound from fl.sounds(), its path, or an audio file's path, not {sound!r}"
+            )
+        if (file := _workspace_audio(sound, "Playlist.place")) is not None:
+            return self._fl._session.place_audio(file.name, _audio_payload(file, self._fl._session), bars_list)
+        try:
+            path = _LoadArgs(sound=sound if isinstance(sound, Sound) else str(sound)).path
+        except ValidationError as exc:
+            raise errors.invalid_argument("Playlist.place", str(exc)) from None
+        return self._fl._session.place_sound(path, bars_list)
+
+
+class Channels(list["Channel"]):
+    """fl.channels: a list of Channel, printed one per line, and ``add``."""
+
+    def __init__(self, fl: FL, channels: Iterable[Channel]) -> None:
+        super().__init__(channels)
+        self._fl = fl
+
+    def add(self, sound: Sound | str | Path) -> Channel:
+        """Add a channel and return it as a Channel: for an instrument preset (a Sound from
+        ``fl.sounds()`` of kind "preset" under Generators, or its path "Plugin presets/Generators/...")
+        a channel playing that instrument, named after the preset; for a sample (a Sound, its path, or
+        the path of any audio file in your workspace, as ``Channel.load`` takes) a sampler channel
+        playing it, named after the file. Write its notes with fl.pattern(p).track(channel).write;
+        a sample plays as ``Channel.load`` describes. Installed VST3 instruments use Plugin presets/VST3/Generators/NAME.fst.
+        FL starts the channel from an audio clip, so a silent 10 ms clip stays in the playlist: it
+        plays nothing (renders stay silent without notes) and fl.playlist does not list it; fl
+        cannot remove it. To put audio straight in the song use fl.playlist.place.
+        """
+        if not isinstance(sound, Sound | str | Path):
+            raise errors.invalid_argument(
+                "Channels.add", f"pass a Sound from fl.sounds(), its path, or an audio file's path, not {sound!r}"
+            )
+        if (file := _workspace_audio(sound, "Channels.add")) is not None:
+            loaded = self._fl._session.add_channel(file.name, _audio_payload(file, self._fl._session))
+            return self._fl.channel(loaded.channel)
+        try:
+            args = _LoadArgs(sound=sound if isinstance(sound, Sound) else str(sound))
+        except ValidationError as exc:
+            raise errors.invalid_argument("Channels.add", str(exc)) from None
+        loaded = self._fl._session.add_channel(args.path)
+        return self._fl.channel(loaded.channel)
+
+    def __repr__(self) -> str:
+        lines = [f"  {c._text()}" for c in self]
+        return "\n".join(["Channels (index 'name' -> mixer track, volume):", *lines])
+
+
+class MixerTracks(Sequence["MixerTrack"]):
+    """fl.mixer: the mixer tracks in use, printed one per line, and ``empty``: how many
+    of FL's other mixer tracks are empty (no channel, effect, send or name of their own).
+    ``fl.mixer[n]`` is mixer track n (0 is the master), in use or not: a MixerTrack to act
+    on, which asks FL nothing until you read one of its fields. A track not in use reads
+    FL's defaults (name "Insert n", fader 0.8, centre, no effects) whatever its fader is;
+    set_levels returns its real values."""
+
+    def __init__(self, fl: FL) -> None:
+        self._fl = fl
+        self._loaded: list[MixerTrack] | None = None
+        self._empty = 0
+
+    def _tracks(self) -> list[MixerTrack]:
+        if self._loaded is None:
+            self._loaded = [MixerTrack._bound(self._fl, t) for t in self._fl._session.mixer_tracks()]
+            self._empty = self._fl._session.mixer_track_count() - len(self._loaded)
+        return self._loaded
+
+    @property
+    def empty(self) -> int:
+        self._tracks()
+        return self._empty
+
+    def __len__(self) -> int:
+        return len(self._tracks())
+
+    def __iter__(self) -> Iterator[MixerTrack]:
+        return iter(self._tracks())
+
+    @overload
+    def __getitem__(self, key: int) -> MixerTrack: ...
+    @overload
+    def __getitem__(self, key: slice) -> list[MixerTrack]: ...
+    def __getitem__(self, key: int | slice) -> MixerTrack | list[MixerTrack]:
+        if isinstance(key, slice):
+            return self._tracks()[key]
+        if isinstance(key, bool) or not isinstance(key, int) or key < 0:
+            raise errors.invalid_argument("fl.mixer", f"a mixer track is its index, 0 (the master) or more, not {key!r}")
+        return MixerTrack._at(self._fl, key)
+
+    def __repr__(self) -> str:
+        lines = [f"  {t._text()}" for t in self._tracks()]
+        return "\n".join([MIXER_HEADING, *lines, f"  (+ {self.empty} empty mixer tracks)"])
+
+
+class ChannelNotFound(ValueError):
+    """Raised with the real channel names so the caller can pick one."""
+
+
+def connect(session: FLSession | None = None) -> FL:
+    """The entrypoint. Builds the default session (``create_session()``) when
+    none is injected; tests inject one wired to fakes."""
+    return FL(session if session is not None else create_session())
+
+
+class FL:
+    """The live FL Studio session: every call applies to FL at once and returns the result,
+    or raises with the reason. Notes, playlist clips, automation clips and the project's
+    notes are read from the song FL opened plus the edits made through fl, so changes to
+    them in FL's own windows are not seen until FL saves the song, which a trial FL cannot
+    do; everything else is read from FL live. A channel is its index, exact name or a unique part of its name."""
+
+    def __init__(self, session: FLSession) -> None:
+        self._session = session
+
+    @property
+    def channels(self) -> Channels:
+        """The channels in FL now, each a Channel (act on one with its methods), with what the
+        project's notes say it is for (``about``; print(fl.scene()) shows it, a channel's
+        printout leaves it out)."""
+        return Channels(self, (Channel._bound(self, c) for c in self._session.live_channels()))
+
+    @property
+    def mixer(self) -> MixerTracks:
+        """FL's mixer tracks in use now (0 is the master): index, name, volume, pan, muted,
+        solo, effects (each an Effect: slot, plugin, params() and set_param()) and sends
+        (target and level). A track is in use when a channel plays into it, it holds an
+        effect, it was renamed, or a track in use sends to it; ``empty`` counts the others.
+        fl.mixer[n] is mixer track n, in use or not: its levels, effects and sends are methods."""
+        return MixerTracks(self)
+
+    @property
+    def playlist(self) -> Playlist:
+        """The playlist's clips, read as fl's own description says: those in the song FL
+        opened, then those added this session with Pattern.place, Pattern.automate and
+        fl.playlist.place: track (None when FL did not report it), start and length in beats,
+        and the pattern (or audio channel) each plays. fl.playlist.place(sound, bars) adds an
+        audio file as a clip."""
+        return Playlist(self)
+
+    @property
+    def patterns(self) -> list[Pattern]:
+        """FL's patterns now, each a Pattern: number, name and length in beats, and its
+        methods. In a new project, pattern 1 already starts the song."""
+        return [Pattern._bound(self, p) for p in self._session.patterns()]
+
+    def scene(
+        self, detail: Literal["summary", "notes"] = "summary", channel: str | int | None = None, pattern: int | None = None
+    ) -> SceneSummary | SceneNotesResult:
+        """The whole project in one digest: print(fl.scene()) shows the project's notes,
+        tempo and key, the playlist, and a line per pattern, channel and mixer track in use
+        (a SceneSummary, whose fields hold the same parts as data). detail="notes" is every
+        note (by channel and pattern), optionally of one channel and one pattern. The notes,
+        clips and project notes are read as fl's own description says; the rest is FL's own
+        answer, and when FL does not answer this raises."""
+        if detail == "summary":
+            return self._session.scene_summary()
+        if detail != "notes":
+            raise errors.invalid_argument("fl.scene", f'detail must be "summary" or "notes", got {detail!r}')
+        return self._session.scene_notes(None if channel is None else self.channel(channel).index, pattern)
+
+    @property
+    def tempo(self) -> float:
+        """FL's tempo now, in BPM."""
+        return self._session.tempo()
+
+    def channel(self, name_or_index: str | int) -> Channel:
+        """A channel: by index, exact name, or a unique part of the name, as FL names it now.
+        Its sound, presets, parameters, levels and mixer routing are its methods. Raises
+        ChannelNotFound listing the channels otherwise."""
+        # THE place channel names resolve - everything past this boundary is ints. The names
+        # are FL's live ones whenever FL is connected (session/state.py channel_names), so a
+        # channel FL just renamed resolves by its new name. A reload settles before
+        # returning, so no live read lands in FL's boot window (dogfood A12).
+        try:
+            args = _ChannelArgs(name_or_index=name_or_index)
+        except ValidationError as exc:
+            raise errors.invalid_argument("fl.channel", str(exc)) from None
+        channels = self._session.channel_names()
+        listing = ", ".join(f"{c.index}: {c.name}" for c in channels) or "(none)"
+        if isinstance(args.name_or_index, int):
+            found = [c for c in channels if c.index == args.name_or_index]
+            if found:
+                return Channel._bound(self, found[0])
+            raise ChannelNotFound(f"No channel at index {args.name_or_index}. Channels: {listing}")
+        exact = [c for c in channels if c.name == args.name_or_index]
+        if len(exact) == 1:
+            return Channel._bound(self, exact[0])
+        partial = [c for c in channels if args.name_or_index.lower() in c.name.lower()]
+        if len(partial) == 1:
+            return Channel._bound(self, partial[0])
+        if len(exact) > 1 or len(partial) > 1:
+            raise ChannelNotFound(f"{args.name_or_index!r} is ambiguous. Channels: {listing}")
+        raise ChannelNotFound(f"No channel matching {args.name_or_index!r}. Channels: {listing}")
+
+    def pattern(self, pattern: int | str | Pattern = 1) -> Pattern:
+        """One of FL's patterns, by number, exact name, a unique part of its name, or a
+        Pattern; pattern 1 by default: its number, name and length in beats, and its notes,
+        clips, clearing and automation as its methods."""
+        try:
+            args = _PatternArgs(pattern=pattern)
+        except ValidationError as exc:
+            raise errors.invalid_argument("fl.pattern", str(exc)) from None
+        return Pattern._bound(self, self._session.pattern(args.pattern))
+
+    def set_tempo(self, bpm: float) -> float:
+        """Set FL's tempo now; returns the tempo FL reports afterwards."""
+        return self._session.set_tempo(bpm)
+
+    def new_pattern(self, name: str, copy_of: int | str | Pattern | None = None) -> Pattern:
+        """Make a new pattern named ``name``: FL's next empty one, or a copy of the pattern
+        ``copy_of`` (as for fl.pattern) with its notes. Returns it as a Pattern: write notes
+        with .track(channel), put it in the song with .place(bars), record automation into
+        it with .automate(...)."""
+        try:
+            args = _NewPatternArgs(name=name, copy_of=copy_of)
+        except ValidationError as exc:
+            raise errors.invalid_argument("fl.new_pattern", str(exc)) from None
+        return Pattern._bound(self, self._session.new_pattern(args.name, args.copy_of))
+
+    def sounds(
+        self,
+        query: str = "",
+        like: Sound | str | Path | None = None,
+        kind: LoadKind | None = None,
+        plugin: str | None = None,
+        limit: int = 20,
+        by: SearchBy = "both",
+    ) -> list[Sound]:
+        """The library's sounds, best match first: FL's stock samples, instrument and
+        effect presets, the CC0 packs' samples ("CC0/..."), and any sample folders the
+        user added ("User/...").
+
+        ``query`` describes the sound ("punchy dry kick", "warm pad with a slow
+        attack") or names it; ``like`` is a reference to match instead or as well: a
+        Sound, a library path, or an audio file in your workspace (an fl.audition render,
+        a chop, a file the user attached). ``by`` picks how they rank:
+
+        - "both" (the default): a sound whose path holds every word of ``query`` comes
+          first ("HouseGen CHat 13", "french horn"), so a name finds its sound; the rest
+          rank by how they sound, with a lift for a name that holds some of the words or
+          means the same ("gospel organ" finds "Church Organ"). A tempo in ``query``
+          ("drum loop 120 bpm") lists the sounds at that ``bpm`` first, each part in this order.
+        - "name": only sounds whose path holds the query's words, most of them first;
+          the way to find an effect preset ("Fruity Parametric EQ 2 kick") or a file by
+          its name.
+        - "sound": by how they sound alone, the name ignored.
+
+        Each Sound has ``kind`` ("preset" or "sample"), ``name``, ``plugin``, ``path``,
+        ``score`` (higher is closer; None when it matched by name only: by "name", an
+        effect preset, which makes no sound alone, or a sound the index lacks; check for
+        None before rounding or sorting by score) and measurements:
+        ``seconds``, ``pitch`` (a sample's MIDI note, None when unpitched or a loop), ``bpm`` (a loop's
+        tempo from its length in whole 4/4 bars, or the one its name states; None when unknown), ``decay``
+        (seconds to 30 dB down), ``brightness`` (Hz), ``low`` and ``high`` (energy share
+        below 150 Hz, above 5 kHz). A preset is measured by its preview, the default
+        fl.audition phrase. ``kind`` keeps one kind; ``plugin`` that plugin's presets;
+        ``limit`` caps the list (at most 200). No query and no ``like``: the library in
+        folder order. fl.read_wav(sound) reads a sample and fl.audition(sound) renders a
+        preset, so a candidate can be heard before it is loaded.
+        """
+        try:
+            args = _SoundsArgs(query=query, kind=kind, plugin=plugin, limit=limit, by=by)
+        except ValidationError as exc:
+            raise errors.invalid_argument("fl.sounds", str(exc)) from None
+        like_path, like_audio = self._reference(like, self._session)
+        return self._session.sounds(
+            args.query,
+            like_path=like_path,
+            like_audio=like_audio,
+            kind=args.kind,
+            plugin=args.plugin,
+            limit=args.limit,
+            by=args.by,
+        )
+
+    @staticmethod
+    def _reference(like: Sound | str | Path | None, session: object = None) -> tuple[str | None, bytes | Path | None]:
+        """fl.sounds' ``like``: a library sound's path, or the bytes of a file you wrote."""
+        if like is None:
+            return None, None
+        if isinstance(like, Sound):
+            return like.path, None
+        if not isinstance(like, str | Path) or not str(like):
+            raise errors.invalid_argument("fl.sounds", f"like= takes a Sound, a library path or an audio file, not {like!r}")
+        path = Path(like)
+        if not path.is_file():
+            return str(like), None
+        if path.stat().st_size > MAX_AUDIO_BYTES:
+            raise errors.invalid_argument("fl.sounds", f"{path.name} is over {MAX_AUDIO_BYTES >> 20} MB; pass a shorter file")
+        return None, _audio_payload(path, session)
+
+    def audition(
+        self, preset: Sound | str, notes: Sequence[NoteInput] | None = None, output: str | Path = "audition.wav"
+    ) -> Render:
+        """Hear an instrument preset before using it: load it on the Audition channel, play
+        ``notes`` (default: a two-bar phrase from C3 to a C major chord) on that channel
+        alone, and record it to ``output``; the Audition channel's notes are put back.
+        Returns the Render (read it with fl.read_wav). Takes about the phrase's length in
+        real time, plus loading the plugin. A sample needs no audition: fl.read_wav(sound).
+        """
+        try:
+            args = _LoadArgs(kind="preset", sound=preset)
+            phrase = None if notes is None else _NOTES.validate_python(list(notes))
+        except ValidationError as exc:
+            raise errors.invalid_argument("fl.audition", str(exc)) from None
+        audition = self._session.audition(args.path, Path(output), notes=phrase)
+        return Render.of(audition.render)
+
+    def render(
+        self,
+        output: str | Path,
+        *,
+        bars: int | None = None,
+        start_bar: int = 1,
+        solo: Sequence[str | int] = (),
+        mute: Sequence[str | int] = (),
+        stems: Literal["channels", "mixer"] | Sequence[str | int] | None = None,
+    ) -> Render | Stems:
+        """Play the song and record the mix to ``output``: how to hear your edits.
+        It plays in real time, so it takes about as long as what it records.
+
+        ``bars``/``start_bar`` record only those bars (four beats a bar; the default is
+        the whole song). ``solo`` channels are the only ones heard; ``mute`` channels
+        are silenced; channels as for fl.channel. FL's channel mutes are put back after.
+        Returns a Render: the WAV's Path, so fl.read_wav(r) reads it, with r.span saying
+        what played (start_bar, beats, tempo_bpm, seconds), r.solo, r.mute, and r.silent
+        when it recorded silence (a solo or a range can: check before dividing by its
+        level). A sampled instrument is silent on keys outside its samples. The WAV is
+        written to the run's renders folder, not the working folder, so keep the Render:
+        fl.read_wav("mix.wav") does not find it.
+
+        ``stems="channels"`` records each channel alone, ``stems="mixer"`` the channels
+        on each mixer track together, one play each (so it takes that many times as
+        long), into files named after ``output``; returns a list of Renders. Only
+        channels with notes in those bars are recorded (and only the mixer tracks they
+        feed); the list's ``.skipped`` names the rest by index. ``stems=["Bass", 3]``
+        records exactly those channels, each alone, notes or not.
+        """
+        try:
+            args = _RenderArgs(bars=bars, start_bar=start_bar, stems=stems)
+        except ValidationError as exc:
+            raise errors.invalid_argument("fl.render", str(exc)) from None
+        channels = {
+            name: tuple(self.channel(c).index for c in ([value] if isinstance(value, str | int) else value))
+            for name, value in (("solo", solo), ("mute", mute))
+        }
+        if args.stems is not None:
+            if solo or mute:
+                raise errors.invalid_argument("fl.render", "stems picks the channels itself; leave out solo and mute")
+            if isinstance(args.stems, list):
+                by, chosen = "channels", tuple(self.channel(c).index for c in args.stems)
+            else:
+                by, chosen = args.stems, ()
+            receipt = self._session.render_stems(
+                Path(output), by, start_bar=args.start_bar, bars=args.bars, channels=chosen
+            )
+            return Stems.of(receipt)
+        return Render.of(
+            self._session.render_wav(Path(output), start_bar=args.start_bar, bars=args.bars, **channels)
+        )
+
+    def save(self) -> None:
+        """Save the song to disk. Never needed for edits to take effect or be heard:
+        they are live in FL immediately. Saving also lets fl read changes made in FL's own
+        windows. A trial FL Studio cannot save."""
+        self._session.save_project()
+
+    def read_wav(self, path: str | Path | Sound) -> tuple[np.ndarray, int]:
+        """Audio's samples, float (frames, channels), and its sample rate: a render, an
+        audio file in your workspace, or a library sample (a Sound from fl.sounds, or its
+        path), so a sample can be heard before it is loaded. Reads FL's Ogg-in-WAV and
+        WavPack stock samples."""
+        if isinstance(path, Sound):
+            return read_wav(self._session.sound_file(path.path))
+        if Path(path).is_file():
+            return read_wav(Path(path))
+        if is_library_path(str(path)):
+            return read_wav(self._session.sound_file(str(path)))
+        # Neither a file here nor a library path: answered at once, without searching the
+        # library for names like it (that search took 15 s on a fresh machine).
+        raise errors.invalid_argument(
+            "fl.read_wav",
+            f"there is no file {str(path)!r}; a render is read through the Render fl.render returned, "
+            "and a library sample is a Sound from fl.sounds() or its path",
+        )
+
+    def separate(self, audio: str | Path, output: str | Path | None = None) -> dict[str, Path]:
+        """Split a recording into four stems: vocals, drums, bass and other (everything
+        else). ``audio`` is an audio file in your workspace, such as one the user attached
+        or a render. Each stem is written as a WAV to the renders folder, named after
+        ``output``, a plain file name ending in .wav (by default after ``audio``):
+        "song.wav" gives "song-vocals.wav", "song-drums.wav" and so on. Returns the
+        stems' paths by name, {"vocals": Path, ...}, which fl.read_wav and
+        Channel.load takes. The stems add back up to the input. Takes about 20 s per
+        minute of audio; the first call can take about 40 s more while the model loads.
+        The song is unchanged.
+        """
+        if not isinstance(audio, str | Path) or not Path(audio).is_file():
+            raise errors.invalid_argument(
+                "fl.separate", f"pass the path of an audio file in your workspace, not {audio!r}"
+            )
+        path = Path(audio)
+        if path.stat().st_size > MAX_AUDIO_BYTES:
+            raise errors.invalid_argument(
+                "fl.separate", f"{path.name} is over {MAX_AUDIO_BYTES >> 20} MB; pass a shorter file"
+            )
+        if output is None:
+            output = (re.sub(r"[^A-Za-z0-9._ -]+", "_", path.stem).strip("._ -")[:90] or "stems") + ".wav"
+        return self._session.separate(_audio_payload(path, self._session), Path(output))
+
+    def meters(self, bars: int = 2, start_bar: int = 1) -> CheckResult:
+        """Play ``bars`` bars (1 to 8) from ``start_bar`` and report which channels
+        made sound, from FL's own mixer meters: what a render of the mix cannot tell
+        apart. Takes about that long; FL is stopped afterwards and nothing in the
+        song changes.
+
+        Returns each channel's name, ``sounded``, ``peak_dbfs`` and the ``reason``
+        it was silent when FL shows one, plus ``summary``: one line to read.
+        ``peak_dbfs`` (and the master's) is None when nothing was heard there, and
+        ``sounded`` None for a channel playing straight into the master; check for None
+        before doing arithmetic on a reading.
+        """
+        return self._session.check(start_bar, bars)
+
+    def undo(self) -> None:
+        """Take back your last change to the song: one fl call, however many steps FL made for
+        it, and again for the one before. Note writes, a cleared track, a placed audio clip and a
+        loaded sound go back through FL's own undo; levels, routing, sends, the tempo and plugin
+        parameters are written back to the value they replaced. FL has no undo for a placed
+        pattern clip, an added channel, an added effect or a new pattern: fl.undo raises and
+        changes nothing when one of the first three is in the way (a new pattern leaves no step
+        for fl to see, so undo leaves it), so set those back yourself. Renders and checks changed
+        nothing, so undo goes past them. FL keeps 100 steps, and a solo render uses dozens. Raises
+        when you have changed nothing, or when someone edited in FL's own windows since."""
+        self._session.undo()
+
+    @contextmanager
+    def draft(self) -> Iterator[Draft]:
+        """Try changes and take them back when the block ends, unless you keep them::
+
+            with fl.draft() as d:
+                fl.channel("Lead").load(preset)
+                fl.pattern(2).track("Lead").write(notes)
+                fl.render("try.wav", bars=2)   # listen to the draft
+                if good:
+                    d.keep()
+
+        Every change made inside is taken back as fl.undo takes back each, also when the
+        block raises; ``d.keep()`` keeps them all. Renders inside the block play the draft.
+        It raises on exit, taking back nothing, when the block made a change fl.undo cannot
+        revert."""
+        mark = self._session.undo_mark()
+        kept = Draft()
+        try:
+            yield kept
+        finally:
+            if not kept.kept:
+                self._session.undo(to=mark)
+
+    def guide(self, name: str | None = None) -> None:
+        """Optional reference notes on techniques and this environment: with no name, print
+        the guides and what each is for; with a name, print that guide. Each ends with a
+        worked example."""
+        found = guides.load()
+        if name is None:
+            print(guides.index(found))
+            return
+        chosen = next((g for g in found if g.name == name), None)
+        if chosen is None:
+            names = [g.name for g in found]
+            raise errors.ToolError(
+                "unknown_target", f"No guide {name!r}.", f"Guides: {', '.join(names)}.", candidates=names
+            )
+        print(chosen.body)
+
+
+class Channel(schemas.Channel):
+    """One channel, live: fl.channel(...), or an item of fl.channels. Its fields are as FL
+    reported them when you got it; its methods change FL and return what FL now has. A
+    channel is its index, exact name or a unique part of its name wherever fl takes one."""
+
+    _fl: FL = PrivateAttr()
+
+    @classmethod
+    def _bound(cls, fl: FL, row: schemas.Channel) -> Channel:
+        bound = cls(**dict(row))
+        bound._fl = fl
+        return bound
+
+    def load(self, sound: Sound | str | Path) -> ChannelSound:
+        """Load a sound into this channel: a Sound from ``fl.sounds()``, its path, or the
+        path of any audio file in your workspace, such as one the user attached or a chop
+        or stretched loop you made with numpy or librosa (WAV, FLAC, AIFF, MP3, Ogg, Opus,
+        M4A or WebM). A Sound is taken as its kind; a path under "Plugin presets/" as a
+        preset, any other as a sample, and a refusal says which it was taken as.
+
+        Installed VST3 paths use Plugin presets/VST3/Generators/NAME.fst or
+        Plugin presets/VST3/Effects/NAME.fst. A sample goes into a sampler channel and FL renames the channel after the file. A
+        plugin channel is refused: an audio file can play from the song with fl.playlist.place
+        instead, and a new channel comes from fl.channels.add. A note plays the
+        sample from its start, at its own pitch on C4 (MIDI 60) and resampled on other keys;
+        some channels stop it when the note ends, so write the note as long as the sample.
+        fl.guide("chops") makes one in Python.
+
+        An instrument preset puts its plugin on the channel, replacing the instrument (a
+        sampler too), and FL names the channel after the preset: the way to change a
+        channel's instrument. An effect preset adds its effect to the next free slot of the
+        mixer track the channel plays through: ``.effect``, an Effect whose params() and
+        set_param() shape it. Returns the channel's name (and instrument) as FL now reports them.
+        """
+        if not isinstance(sound, Sound | str | Path):
+            raise errors.invalid_argument(
+                "Channel.load", f"pass a Sound from fl.sounds(), its path, or an audio file's path, not {sound!r}"
+            )
+        path = sound if isinstance(sound, Sound) else str(sound)
+        kind: LoadKind = sound.kind if isinstance(sound, Sound) else "preset" if is_preset_path(path) else "sample"
+        # Anything that is not a file in the workspace is a library sound: a guessed name
+        # ("909 Kick") is refused by the engine naming the closest real ones.
+        if kind == "sample" and (file := _workspace_audio(sound, "Channel.load")) is not None:
+            return self._fl._session.load_audio(self.index, file.name, _audio_payload(file, self._fl._session))
+        try:
+            args = _LoadArgs(sound=path)
+        except ValidationError as exc:
+            raise errors.invalid_argument("Channel.load", str(exc)) from None
+        loaded = self._fl._session.load_sound(self.index, args.path, kind)
+        if kind == "sample" or loaded.effect is None:
+            return loaded
+        return loaded.model_copy(update={"effect": Effect._bound(self._fl, loaded.effect)})
+
+    def presets(self) -> list[str]:
+        """The names of a plugin channel's presets, in FL's order: a preset's index is
+        its place in this list. A sampler channel has none and raises."""
+        return self._fl._session.presets(self.index)
+
+    def set_preset(self, preset: int | str) -> ChannelPreset:
+        """Switch a plugin channel to a preset from ``presets()``: by index, by
+        name (any case), or by a unique part of a name. FL steps through its presets to
+        get there and renames the channel to the preset; returns the preset FL now has.
+        The preset replaces the plugin's sound, including earlier set_param changes.
+        """
+        try:
+            args = _SetPresetArgs(preset=preset)
+        except ValidationError as exc:
+            raise errors.invalid_argument("Channel.set_preset", str(exc)) from None
+        return self._fl._session.set_preset(self.index, args.preset)
+
+    def patch_verified(
+        self, changes: dict[int, float], *, expected: dict[int, str], tolerance: float = 0.002
+    ):
+        """Batch-set exposed normalized controls by index. Require expected names from params().
+        Re-read after the batch and attempt rollback on failure. Stop playback first."""
+        from .verified import patch_verified
+
+        return patch_verified(self, changes, expected=expected, tolerance=tolerance)
+
+    def params(self, query: str | None = None, limit: int = 40) -> list[PluginParam]:
+        """The instrument's parameters with their current values (normalized 0..1).
+        ``query`` filters by name substring; ``limit`` caps how many are listed. A sampler
+        channel has no instrument plugin, so no parameters, and raises: shape a sample with
+        Channel.set_levels or an effect on its mixer track (Channel.load of an effect preset, then .effect)."""
+        try:
+            args = _ParamsArgs(query=query, limit=limit)
+        except ValidationError as exc:
+            raise errors.invalid_argument("Channel.params", str(exc)) from None
+        return self._fl._session.plugin_params(self.index, query=args.query, limit=args.limit)
+
+    def set_param(self, param: int | str, value: float | str) -> PluginParam:
+        """Set a parameter by index or name to a normalized value (0..1), or to a
+        display/option string where the plugin's labels are known. Returns FL's
+        value, which may snap to the control's own steps.
+        """
+        try:
+            args = _ParamSetArgs(param=param, value=value)
+        except ValidationError as exc:
+            raise errors.invalid_argument("Channel.set_param", str(exc)) from None
+        return self._fl._session.set_plugin_param(self.index, args.param, args.value)
+
+    def set_levels(
+        self, *, volume: float | None = None, pan: float | None = None, pitch: int | None = None
+    ) -> ChannelLevels:
+        """Set this channel's volume (0..1), pan (-1..1) and/or pitch (semitones); returns FL's values.
+        A mixer track's own fader is fl.mixer[n].set_levels."""
+        try:
+            args = _ChannelLevelsArgs(volume=volume, pan=pan, pitch=pitch)
+        except ValidationError as exc:
+            raise errors.invalid_argument("Channel.set_levels", str(exc)) from None
+        if args.volume is None and args.pan is None and args.pitch is None:
+            raise errors.invalid_argument("Channel.set_levels", "pass volume, pan, and/or pitch")
+        return self._fl._session.set_channel_levels(
+            self.index, volume=args.volume, pan=args.pan, pitch_semitones=args.pitch
+        )
+
+    def route(self, mixer_track: int) -> ChannelRoute:
+        """Play this channel through ``mixer_track``, where 0 is the master. Returns the
+        mixer track FL now routes it to."""
+        try:
+            args = _RouteArgs(mixer_track=mixer_track)
+        except ValidationError as exc:
+            raise errors.invalid_argument("Channel.route", str(exc)) from None
+        return self._fl._session.route_channel(self.index, args.mixer_track)
+
+
+class MixerTrack(schemas.MixerTrack):
+    """One mixer track, live: fl.mixer[n] (0 is the master), or an item of fl.mixer. Its
+    fields are as FL reported them when you got it; its methods change FL and return what
+    FL now has."""
+
+    _fl: FL = PrivateAttr()
+
+    @classmethod
+    def _bound(cls, fl: FL, row: schemas.MixerTrack) -> MixerTrack:
+        bound = cls(**{**dict(row), "effects": [Effect._bound(fl, e) for e in row.effects]})
+        bound._fl = fl
+        return bound
+
+    @classmethod
+    def _at(cls, fl: FL, index: int) -> MixerTrack:
+        """Track ``index`` without asking FL anything: its fields are read on first use."""
+        handle = cls.model_construct(index=index)
+        for field in cls.model_fields:
+            if field != "index":
+                handle.__dict__.pop(field, None)
+        handle._fl = fl
+        return handle
+
+    def __getattr__(self, name: str) -> Any:
+        if name in schemas.MixerTrack.model_fields:
+            row = next(
+                (t for t in self._fl._session.mixer_tracks() if t.index == self.index),
+                schemas.MixerTrack(index=self.index, name=f"Insert {self.index}"),
+            )
+            self.__dict__.update({**dict(row), "effects": [Effect._bound(self._fl, e) for e in row.effects]})
+            return self.__dict__[name]
+        return super().__getattr__(name)
+
+    def set_levels(self, *, volume: float | None = None, pan: float | None = None) -> MixerLevels:
+        """Set this mixer track's fader: ``volume`` 0..1, where 0.8 is 0 dB, and/or ``pan``
+        -1..1. Returns both as FL now has them. A channel's own levels are
+        Channel.set_levels."""
+        try:
+            args = _MixerLevelsArgs(volume=volume, pan=pan)
+        except ValidationError as exc:
+            raise errors.invalid_argument("MixerTrack.set_levels", str(exc)) from None
+        if args.volume is None and args.pan is None:
+            raise errors.invalid_argument("MixerTrack.set_levels", "pass volume and/or pan")
+        return self._fl._session.set_mixer_levels(self.index, volume=args.volume, pan=args.pan)
+
+    def send(self, dst_track: int, level: float | None = None, on: bool = True) -> MixerSend:
+        """Send this mixer track to mixer track ``dst_track`` (0 is the master), or stop
+        sending with ``on=False``. ``level`` is 0..1 (FL's default send is 0.8); None keeps
+        the send's level. Returns the send as FL now has it; a send that is off has level None.
+        """
+        try:
+            args = _SendArgs(dst_track=dst_track, level=level, on=on)
+        except ValidationError as exc:
+            raise errors.invalid_argument("MixerTrack.send", str(exc)) from None
+        if self.index == args.dst_track:
+            raise errors.invalid_argument("MixerTrack.send", "a mixer track cannot send to itself")
+        if not args.on and args.level is not None:
+            raise errors.invalid_argument("MixerTrack.send", "a send that is off has no level; pass level only with on=True")
+        return self._fl._session.set_send(self.index, args.dst_track, on=args.on, level=args.level)
+
+    def effect(self, slot: int) -> Effect:
+        """The effect in ``slot`` (0..9) of this mixer track, the same Effect fl.mixer and
+        Channel.load(effect preset).effect give: ``params()`` and ``set_param()`` as for a
+        channel's instrument, with FL's own text for each value ("-35.4dB", "20.0:1") in
+        ``display``. Raises when the slot holds no effect::
+
+            fx = fl.channel("Pad").load("Plugin presets/Effects/Fruity Reeverb 2/Default.fst").effect
+            fx.set_param("Decay time", 0.3)
+            fl.mixer[fx.mixer_track].effect(fx.slot).params("decay")
+
+        A compressor's sidechain input is not among its parameters: FL sets it only in the
+        plugin's window, so code cannot key one effect from another track (fl.guide("sidechain")
+        draws the ducking with Pattern.automate instead).
+        """
+        try:
+            args = _EffectArgs(slot=slot)
+        except ValidationError as exc:
+            raise errors.invalid_argument("MixerTrack.effect", str(exc)) from None
+        return Effect._bound(self._fl, self._fl._session.effect(self.index, args.slot))
+
+
+class Pattern(PatternInfo):
+    """One of FL's patterns: fl.pattern(...), fl.new_pattern(...), or an item of fl.patterns.
+    Its number, name and beats are as FL reported them when you got it; its methods change
+    FL and return what FL now has."""
+
+    _fl: FL = PrivateAttr()
+
+    @classmethod
+    def _bound(cls, fl: FL, info: PatternInfo) -> Pattern:
+        bound = cls(**dict(info))
+        bound._fl = fl
+        return bound
+
+    def __repr__(self) -> str:
+        return f"Pattern({self.number} {self.name!r}, {self.beats:g} beats)"
+
+    def track(self, channel: str | int) -> Track:
+        """A channel's piano roll in this pattern: the channel as for fl.channel."""
+        return Track(self._fl, self._fl.channel(channel).index, self.number)
+
+    def clear(self) -> list[WriteResult]:
+        """Clear the notes of every track in this pattern, as write([], mode="replace") does for one, so
+        its clips play no notes. The clips and the pattern stay: fl cannot remove either.
+        Automation that Pattern.automate recorded in the pattern stays too; to cancel it, automate
+        the same pattern and span again with the control's original value. Returns one
+        WriteResult per track cleared."""
+        return self._fl._session.clear_pattern(self.number)
+
+    def rename(self, name: str) -> Pattern:
+        """Rename this pattern; returns it with the name FL now shows."""
+        try:
+            args = _RenamePatternArgs(pattern=self.number, name=name)
+        except ValidationError as exc:
+            raise errors.invalid_argument("Pattern.rename", str(exc)) from None
+        return Pattern._bound(self._fl, self._fl._session.rename_pattern(args.pattern, args.name))
+
+    def place(self, bars: int | Sequence[int]) -> list[PlacedClip]:
+        """Put this pattern in the song at each of ``bars``: FL adds a clip
+        of it there, on a playlist track it picks, and the song plays it from that bar.
+        Give every bar a pattern plays at in one call: FL adds a pattern's clip only
+        before its first clip, so a later bar for a pattern already in the song is
+        refused (place a copy from fl.new_pattern(name, copy_of=...) there instead).
+        FL plays a moment from each bar to add it, and leaves song mode on so a render
+        plays the song. fl cannot move or remove a clip. Returns each clip with the track
+        FL newly reports playing at that bar; track None means FL reported none, so that
+        clip is not confirmed (FL reports only some clips of notes)."""
+        try:
+            args = _PlaceArgs(pattern=self.number, bars=bars if isinstance(bars, int) else list(bars))
+        except ValidationError as exc:
+            raise errors.invalid_argument("Pattern.place", str(exc)) from None
+        bars_list = [args.bars] if isinstance(args.bars, int) else args.bars
+        return self._fl._session.place(args.pattern, bars_list)
+
+    def automate(
+        self,
+        points: Sequence[AutomationPointInput],
+        *,
+        bar: int,
+        param: int | str = "volume",
+        channel: str | int | None = None,
+        mixer_track: int | None = None,
+        slot: int | None = None,
+    ) -> AutomationTake:
+        """Move a control over time from ``bar``: a filter sweep, a volume ride, a riser.
+        ``points`` are {"position": beats from bar, "value": 0..1} joined by straight
+        lines, the first at beat 0; values span the control's range (pan: 0.5 centre).
+
+        The control: ``channel`` (as for fl.channel) with param "volume", "pan" or one of
+        its instrument's parameters (index or name, see Channel.params); or ``mixer_track``
+        (0 is the master) with "volume" or "pan", or with ``slot`` for a parameter of the
+        effect in that slot (see fl.mixer).
+
+        FL records the moves into this pattern and puts it in the song at ``bar``: a first
+        take is fl.new_pattern("Filter sweep").automate(...). To change the moves, automate the
+        same pattern again at the same bar, which replaces them over the beats you give;
+        recording the same pattern and span with the control's original value cancels the
+        effect. It plays in real time twice (recording, then playing back to check), so it takes
+        about twice as long as the automation. Returns FL's playback: ``points`` and
+        ``max_error``, and the ``pattern``."""
+        try:
+            args = _AutomateArgs(
+                points=_AUTOMATION_POINTS.validate_python(points),
+                bar=bar,
+                param=param,
+                mixer_track=mixer_track,
+                slot=slot,
+            )
+        except ValidationError as exc:
+            raise errors.invalid_argument("Pattern.automate", str(exc)) from None
+        index = None if channel is None else self._fl.channel(channel).index
+        take = self._fl._session.automate(
+            args.points, args.bar, self.number, args.param, index, args.mixer_track, args.slot
+        )
+        return take.model_copy(update={"pattern": Pattern._bound(self._fl, take.pattern)})
+
+
+class Track:
+    """One channel's piano roll in one pattern: fl.pattern(p).track(channel)."""
+
+    def __init__(self, fl: FL, channel: int, pattern: int = 1) -> None:
+        try:
+            args = _TargetArgs(channel=channel, pattern=pattern)
+        except ValidationError as exc:
+            raise errors.invalid_argument("Track", str(exc)) from None
+        self.channel = args.channel
+        self.pattern = args.pattern
+        self._fl = fl
+
+    def write(self, notes: Sequence[NoteInput], mode: NoteWriteMode = "merge") -> WriteResult:
+        """Write notes to this track now; "merge" adds them, "replace" swaps the pattern's notes.
+
+        Returns how many notes were written and the track's total afterwards.
+        The notes are in FL when this returns: read them back with notes(),
+        hear them with fl.render(). Raises if FL did not take the edit.
+        """
+        try:
+            normalized_notes = _NOTES.validate_python(notes)
+            normalized_mode = _WRITE_MODE.validate_python(mode)
+        except ValidationError as exc:
+            raise errors.invalid_argument("Track.write", str(exc)) from None
+        target = Target(pattern=self.pattern, channel=self.channel)
+        return self._fl._session.write_notes(target, normalized_notes, normalized_mode)
+
+    def notes(self) -> list[Note]:
+        """The notes on this track's pattern, read as fl's own description says: those in
+        the song FL opened, with this session's writes applied."""
+        target = Target(pattern=self.pattern, channel=self.channel)
+        return self._fl._session.read_notes(target)
+
+
+class Effect(MixerEffect):
+    """One mixer effect, live: where it is (``mixer_track``, ``slot``), its ``plugin``, and its
+    parameters through ``params()`` and ``set_param()``. fl.mixer[n].effect(slot), fl.mixer's ``effects`` and
+    Channel.load(effect preset).effect all give one."""
+
+    _fl: FL = PrivateAttr()
+
+    @classmethod
+    def _bound(cls, fl: FL, effect: MixerEffect) -> Effect:
+        bound = cls(mixer_track=effect.mixer_track, slot=effect.slot, plugin=effect.plugin)
+        bound._fl = fl
+        return bound
+
+    def patch_verified(
+        self, changes: dict[int, float], *, expected: dict[int, str], tolerance: float = 0.002
+    ):
+        """Batch-set exposed normalized controls by index. Require expected names from params().
+        Re-read after the batch and attempt rollback on failure. Stop playback first."""
+        from .verified import patch_verified
+
+        return patch_verified(self, changes, expected=expected, tolerance=tolerance)
+
+    def params(self, query: str | None = None, limit: int = 40) -> list[PluginParam]:
+        """The effect's parameters with their current values (normalized 0..1).
+        ``query`` filters by name substring; ``limit`` caps how many are listed."""
+        try:
+            args = _ParamsArgs(query=query, limit=limit)
+        except ValidationError as exc:
+            raise errors.invalid_argument("Effect.params", str(exc)) from None
+        return self._fl._session.effect_params(self.mixer_track, self.slot, query=args.query, limit=args.limit)
+
+    def set_param(self, param: int | str, value: float | str) -> PluginParam:
+        """Set a parameter by index or name to a normalized value (0..1). Returns FL's
+        value, which may snap to the control's own steps."""
+        try:
+            args = _ParamSetArgs(param=param, value=value)
+        except ValidationError as exc:
+            raise errors.invalid_argument("Effect.set_param", str(exc)) from None
+        return self._fl._session.set_effect_param(self.mixer_track, self.slot, args.param, args.value)
